@@ -1,5 +1,5 @@
 /* gifsicle.h - Function declarations for gifsicle.
-   Copyright (C) 1997-2025 Eddie Kohler, ekohler@gmail.com
+   Copyright (C) 1997-2026 Eddie Kohler, ekohler@gmail.com
    This file is part of gifsicle.
 
    Gifsicle is free software. It is distributed under the GNU Public License,
@@ -212,6 +212,8 @@ void error(int need_file, const char* format, ...);
 void lerror(const char* landmark, const char* format, ...);
 void context_message(int need_file, const char* format, ...);
 void clp_error_handler(Clp_Parser *clp, const char *clp_message);
+void compress_image(Gif_Stream* gfs, Gif_Image* gfi,
+                    const Gif_CompressInfo* gcinfo);
 void usage(Clp_Parser* clp);
 void short_usage(Clp_Parser* clp);
 
@@ -353,6 +355,7 @@ Gif_Stream *    merge_frame_interval(Gt_Frameset*, int f1, int f2,
 void            merger_reset(void);
 void            clear_frameset(Gt_Frameset*, int from);
 void            blank_frameset(Gt_Frameset*, int from, int to, int delete_ob);
+void            clip_image_to_screen(Gif_Image*, int sw, int sh);
 
 /*****
  * mode

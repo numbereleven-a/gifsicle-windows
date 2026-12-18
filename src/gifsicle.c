@@ -1,6 +1,6 @@
 /* -*- c-basic-offset: 2 -*- */
 /* gifsicle.c - gifsicle's main loop.
-   Copyright (C) 1997-2025 Eddie Kohler, ekohler@gmail.com
+   Copyright (C) 1997-2026 Eddie Kohler, ekohler@gmail.com
    This file is part of gifsicle.
 
    Gifsicle is free software. It is distributed under the GNU Public License,
@@ -462,7 +462,7 @@ void
 set_frame_change(Clp_Parser* clp, int kind)
 {
   int i;
-  Gt_Frameset *fset;
+  Gt_Frameset *fset, *infs;
   Gt_FrameSpec* gtfspec = (Gt_FrameSpec*) clp->val.cs;
 
   if (set_mode(BLANK_MODE) < 0)
@@ -478,12 +478,15 @@ set_frame_change(Clp_Parser* clp, int kind)
     gtfspec->frame1 = gtfspec->frame2;
     gtfspec->frame2 = i;
   }
-  /* frame specs are relative to the most recent input */
+  /* frame specs are relative to the most recent input, whose frames start
+     at first_input_frame in input_frames (which differs from gtst.frames
+     if the input was inserted into another GIF) */
+  infs = gtst.input_frames ? gtst.input_frames : gtst.frames;
   if (kind == REPLACE_OPT || kind == INSERT_OPT) {
     gtfspec->frame1 += gtst.first_input_frame;
     gtfspec->frame2 += gtst.first_input_frame;
     if (gtfspec->frame1 < gtst.first_input_frame
-        || gtfspec->frame2 >= gtst.frames->count) {
+        || gtfspec->frame2 >= infs->count) {
       stop_error("frame out of range");
       return;
     }
@@ -497,17 +500,17 @@ set_frame_change(Clp_Parser* clp, int kind)
 
    case REPLACE_OPT:
     for (i = gtfspec->frame1; i < gtfspec->frame2; i++)
-      FRAME(gtst.frames, i).use = 0;
+      FRAME(infs, i).use = 0;
     /* We want to use the last frame's delay, but nothing else about it. */
-    FRAME(gtst.frames, i).use = -1;
+    FRAME(infs, i).use = -1;
     /* FALLTHRU */
 
    case INSERT_OPT:
     /* Define a nested frameset (or use an existing one). */
-    fset = FRAME(gtst.frames, gtfspec->frame2).nest;
+    fset = FRAME(infs, gtfspec->frame2).nest;
     if (!fset)
       fset = new_frameset(8);
-    FRAME(gtst.frames, gtfspec->frame2).nest = fset;
+    FRAME(infs, gtfspec->frame2).nest = fset;
 
     /* Later: Merge frames at the end of the nested frameset. */
     mode = INSERTING;
@@ -597,7 +600,8 @@ show_frame(int imagenumber, int usename)
     break;
 
    case DELETING:
-    frame = &FRAME(gtst.frames, gtst.first_input_frame + imagenumber);
+    /* see set_frame_change */
+    frame = &FRAME(gtst.input_frames, gtst.first_input_frame + imagenumber);
     frame->use = 0;
     break;
 
@@ -825,8 +829,12 @@ input_stream(const char *name)
   /* read file */
   {
     int old_error_count = gtmsgs.error_count;
-    gfs = Gif_FullReadFile(f, gtst.gif_read_flags | GIF_READ_COMPRESSED,
-                           name, gifread_error);
+    Gif_UncompressInfo gucinfo;
+    Gif_InitUncompressInfo(&gucinfo);
+    gucinfo.flags = gtst.gif_read_flags | GIF_READ_COMPRESSED;
+    gucinfo.landmark = name;
+    gucinfo.handler = gifread_error;
+    gfs = Gif_FullReadFile(f, &gucinfo);
     if ((!gfs || (Gif_ImageCount(gfs) == 0 && gfs->errors > 0))
         && componentno != 1)
       lerror(name, "trailing garbage ignored");
@@ -925,12 +933,25 @@ input_stream(const char *name)
   def_frame = old_def_frame;
 
   if (gtst.unoptimizing) {
+    /* Unoptimizing uncompresses every frame, so check frame sizes as well
+       as the screen: a frame can be larger than the screen. */
+    int too_large_frame = -1;
     Gif_CalculateScreenSize(gfs, 0);
+    for (i = 0; i < gfs->nimages && too_large_frame < 0; i++)
+      if (gfs->images[i]->width > gtst.max_screen_width
+          || gfs->images[i]->height > gtst.max_screen_height)
+        too_large_frame = i;
     if (gfs->screen_width > gtst.max_screen_width
         || gfs->screen_height > gtst.max_screen_height) {
       lerror(name, "screen size %dx%d too large to unoptimize\n"
              "  (The limit is %dx%d. Change it with %<--max-screen%>.)",
              gfs->screen_width, gfs->screen_height,
+             gtst.max_screen_width, gtst.max_screen_height);
+    } else if (too_large_frame >= 0) {
+      lerror(name, "frame size %dx%d too large to unoptimize\n"
+             "  (The limit is %dx%d. Change it with %<--max-screen%>.)",
+             gfs->images[too_large_frame]->width,
+             gfs->images[too_large_frame]->height,
              gtst.max_screen_width, gtst.max_screen_height);
     } else if (!Gif_FullUnoptimize(gfs, GIF_UNOPTIMIZE_SIMPLEST_DISPOSAL)) {
       if (!gtmsgs.unoptimize_complexity_context) {
@@ -1033,7 +1054,7 @@ do_colormap_change(Gif_Stream *gfs)
 
     /* set up the histogram */
     {
-      uint32_t ntransp;
+      kchist_count_t ntransp;
       int i, any_locals = 0;
       for (i = 0; i < gfs->nimages; i++)
         if (gfs->images[i]->local)
@@ -1102,12 +1123,17 @@ write_stream(const char *output_name, Gif_Stream *gfs)
   }
 
   if (f) {
-    Gif_FullWriteFile(gfs, &gif_write_info, f);
+    int ok = Gif_FullWriteFile(gfs, &gif_write_info, f);
     if (f != stdout)
       fclose(f);
     else
       fflush(f);                /* gifsicle_main may run again */
-    gtst.any_output_successful = 1;
+    if (ok)
+      gtst.any_output_successful = 1;
+    else
+      /* the truncated output file is left in place */
+      stop_error("%s: compressed image too large, output is incomplete",
+                 output_name);
   } else
     lerror(output_name, "%s", strerror(errno));
 }
@@ -1286,6 +1312,9 @@ output_frames(void)
 
   gtst.active_next_output = 0;
   clear_frameset(gtst.frames, 0);
+  /* clearing may have freed the input's nested frameset */
+  gtst.input_frames = gtst.frames;
+  gtst.first_input_frame = 0;
 
   /* cropping: clear the 'crop->ready' information, which depended on the last
      input image. */
@@ -2386,7 +2415,7 @@ gifsicle_main(int argc, char *argv[])
 #else
       printf("LCDF Gifsicle %s\n", VERSION);
 #endif
-      printf("Copyright (C) 1997-2025 Eddie Kohler\n\
+      printf("Copyright (C) 1997-2026 Eddie Kohler\n\
 This is free software; see the source for copying conditions.\n\
 There is NO warranty, not even for merchantability or fitness for a\n\
 particular purpose.\n");

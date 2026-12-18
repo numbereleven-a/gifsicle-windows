@@ -1,6 +1,6 @@
 .\" -*- mode: nroff -*-
 .AM
-.ds V 1.99
+.ds V 1.100
 .ds E " \-\- 
 .if t .ds E \(em
 .de Op
@@ -205,9 +205,9 @@ and the numeric extension is the frame number.
 Same as
 .Op \-\-explode ","
 but write any named frames to files \(oqxxx.\fIname\fR\(cq instead of
-\(oqxxx.\fIframe-number\fR\(cq.  Frames are named using the
+\(oqxxx.\fIframe-number\fR\(cq. Frame names use the extension set by the
 .Qo \-\-name
-option.
+option; names containing dangerous characters are not used.
 '
 .\" -----------------------------------------------------------------
 .SS General Options
@@ -315,7 +315,9 @@ and
 .Op \-\-unoptimize ,
 allocate memory in proportion to the screen. When an output's logical
 screen would exceed the limit, gifsicle reports an error and doesn't write
-that output; it also won't unoptimize such an input. The limit doesn't apply to an explicit
+that output; it also won't unoptimize such an input. A frame that is itself
+larger than the limit is treated the same way, even if it lies outside the
+logical screen or would be cropped. The limit doesn't apply to an explicit
 .Op \-\-logical\-screen
 size or to resize options, but it does apply to frames that extend beyond
 an explicit logical screen.

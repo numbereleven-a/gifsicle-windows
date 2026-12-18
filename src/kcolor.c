@@ -1,5 +1,5 @@
 /* kcolor.c - Kcolor subsystem for gifsicle.
-   Copyright (C) 1997-2025 Eddie Kohler, ekohler@gmail.com
+   Copyright (C) 1997-2026 Eddie Kohler, ekohler@gmail.com
    This file is part of gifsicle.
 
    Gifsicle is free software. It is distributed under the GNU Public License,
@@ -286,17 +286,23 @@ void kchist_cleanup(kchist* kch) {
 
 kchistitem* kchist_add(kchist* kch, kcolor k, kchist_count_t count) {
     unsigned hash1, hash2 = 0;
+    uint32_t x;
     kacolor ka;
     kchistitem *khi;
     ka.k = k;
     ka.a[3] = 0;
 
     if (!kch->capacity
-        || kch->n > ((kch->capacity * 3) >> 4))
+        || (unsigned) kch->n > (((unsigned) kch->capacity * 3) >> 4))
         kchist_grow(kch);
-    hash1 = (((ka.a[0] & 0x7FE0) << 15)
-             | ((ka.a[1] & 0x7FE0) << 5)
-             | ((ka.a[2] & 0x7FE0) >> 5)) % kch->capacity;
+    /* Mix all the bits: similar colors, as in gradients or after a strong
+       gamma, differ only in a few low bits, and must not collide */
+    x = (((uint32_t) (uint16_t) ka.a[0] << 16) | (uint16_t) ka.a[1])
+        * 0x9E3779B1U;
+    x ^= x >> 15;
+    x = (x ^ (uint16_t) ka.a[2]) * 0x85EBCA77U;
+    x ^= x >> 16;
+    hash1 = x % (unsigned) kch->capacity;
 
     while (1) {
         khi = &kch->h[hash1];
@@ -304,10 +310,10 @@ kchistitem* kchist_add(kchist* kch, kcolor k, kchist_count_t count) {
             || memcmp(&khi->ka, &ka, sizeof(ka)) == 0)
             break;
         if (!hash2) {
-            hash2 = (((ka.a[0] & 0x03FF) << 20)
-                     | ((ka.a[1] & 0x03FF) << 10)
-                     | (ka.a[2] & 0x03FF)) % kch->capacity;
-            hash2 = hash2 ? hash2 : 1;
+            /* capacity is prime, so any nonzero step visits every slot */
+            x *= 0xC2B2AE3DU;
+            x ^= x >> 15;
+            hash2 = 1 + x % (unsigned) (kch->capacity - 1);
         }
         hash1 += hash2;
         if (hash1 >= (unsigned) kch->capacity)
@@ -318,17 +324,21 @@ kchistitem* kchist_add(kchist* kch, kcolor k, kchist_count_t count) {
         khi->ka = ka;
         ++kch->n;
     }
-    khi->count += count;
-    if (khi->count < count)
-        khi->count = (kchist_count_t) -1;
+    khi->count = kchist_count_add(khi->count, count);
     return khi;
 }
 
 static void kchist_grow(kchist* kch) {
     kchistitem* oldh = kch->h;
-    int i, oldcapacity = kch->capacity ? kch->capacity : kch->n;
-    for (i = 0; kchist_sizes[i] <= oldcapacity; ++i)
-        /* do nothing */;
+    int i = 0, oldcapacity = kch->capacity ? kch->capacity : kch->n;
+    while (i + 1 < (int) (sizeof(kchist_sizes) / sizeof(kchist_sizes[0]))
+           && kchist_sizes[i] <= oldcapacity) {
+        ++i;
+    }
+    if (kchist_sizes[i] <= oldcapacity) {
+        /* already at the largest table size */
+        fatal_error("too many colors");
+    }
     kch->capacity = kchist_sizes[i];
     kch->h = Gif_NewArray(kchistitem, kch->capacity);
     kch->n = 0;
@@ -353,9 +363,10 @@ void kchist_compress(kchist* kch) {
     kch->capacity = 0;
 }
 
-void kchist_make(kchist* kch, Gif_Stream* gfs, uint32_t* ntransp_store) {
-    uint32_t gcount[256], lcount[256];
-    uint32_t nbackground = 0, ntransparent = 0;
+void kchist_make(kchist* kch, Gif_Stream* gfs,
+                 kchist_count_t* ntransp_store) {
+    kchist_count_t gcount[256], count[256];
+    kchist_count_t nbackground = 0, ntransparent = 0;
     int x, y, i, imagei;
     kchist_init(kch);
 
@@ -366,16 +377,11 @@ void kchist_make(kchist* kch, Gif_Stream* gfs, uint32_t* ntransp_store) {
     for (imagei = 0; imagei < gfs->nimages; ++imagei) {
         Gif_Image* gfi = gfs->images[imagei];
         Gif_Colormap* gfcm = gfi->local ? gfi->local : gfs->global;
-        uint32_t* count = gfi->local ? lcount : gcount;
-        uint32_t old_transparent_count = 0;
         int only_compressed = (gfi->img == 0);
         if (!gfcm)
             continue;
-        if (count == lcount)
-            for (i = 0; i != 256; ++i)
-                count[i] = 0;
-        if (gfi->transparent >= 0)
-            old_transparent_count = count[gfi->transparent];
+        for (i = 0; i != 256; ++i)
+            count[i] = 0;
 
         /* unoptimize the image if necessary */
         if (only_compressed)
@@ -388,21 +394,28 @@ void kchist_make(kchist* kch, Gif_Stream* gfs, uint32_t* ntransp_store) {
                 ++count[*data];
         }
 
-        /* add counted colors to global histogram (local only) */
-        if (gfi->local)
+        if (gfi->transparent >= 0) {
+            ntransparent = kchist_count_add(ntransparent,
+                                            count[gfi->transparent]);
+            count[gfi->transparent] = 0;
+        }
+
+        /* add counted colors to the histogram (local colormap) or to the
+           global colormap's counts */
+        if (gfi->local) {
             for (i = 0; i != gfcm->ncol; ++i)
-                if (count[i] && i != gfi->transparent)
+                if (count[i])
                     kchist_add(kch, kc_makegfcg(&gfcm->col[i]), count[i]);
-        if (gfi->transparent >= 0
-            && count[gfi->transparent] != old_transparent_count) {
-            ntransparent += count[gfi->transparent] - old_transparent_count;
-            count[gfi->transparent] = old_transparent_count;
+        } else {
+            for (i = 0; i != 256; ++i)
+                gcount[i] = kchist_count_add(gcount[i], count[i]);
         }
 
         /* if this image has background disposal, count its size towards the
            background's pixel count */
         if (gfi->disposal == GIF_DISPOSAL_BACKGROUND)
-            nbackground += (unsigned) gfi->width * (unsigned) gfi->height;
+            nbackground = kchist_count_add(nbackground, (unsigned) gfi->width
+                                           * (unsigned) gfi->height);
 
         /* throw out compressed image if necessary */
         if (only_compressed)
@@ -411,9 +424,10 @@ void kchist_make(kchist* kch, Gif_Stream* gfs, uint32_t* ntransp_store) {
 
     if (gfs->images[0]->transparent < 0
         && gfs->global && gfs->background < gfs->global->ncol)
-        gcount[gfs->background] += nbackground;
+        gcount[gfs->background] = kchist_count_add(gcount[gfs->background],
+                                                   nbackground);
     else
-        ntransparent += nbackground;
+        ntransparent = kchist_count_add(ntransparent, nbackground);
 
     if (gfs->global)
         for (i = 0; i != gfs->global->ncol; ++i)
@@ -438,6 +452,8 @@ struct kd3_treepos {
 void kd3_init(kd3_tree* kd3, kcolor (*transform)(int, int, int)) {
     kd3->tree = NULL;
     kd3->ks = Gif_NewArray(kcolor, 256);
+    /* Pixel values can exceed nitems, so make unused colors black */
+    memset(kd3->ks, 0, sizeof(kcolor) * 256);
     kd3->nitems = 0;
     kd3->items_cap = 256;
     kd3->transform = transform ? transform : kc_make8g;
@@ -455,6 +471,8 @@ void kd3_add_transformed(kd3_tree* kd3, kcolor k) {
     if (kd3->nitems == kd3->items_cap) {
         kd3->items_cap *= 2;
         Gif_ReArray(kd3->ks, kcolor, kd3->items_cap);
+        memset(&kd3->ks[kd3->nitems], 0,
+               sizeof(kcolor) * (kd3->items_cap - kd3->nitems));
     }
     kd3->ks[kd3->nitems] = k;
     ++kd3->nitems;

@@ -1,5 +1,5 @@
 /* optimize.c - Functions to optimize animated GIFs.
-   Copyright (C) 1997-2021 Eddie Kohler, ekohler@gmail.com
+   Copyright (C) 1997-2026 Eddie Kohler, ekohler@gmail.com
    This file is part of gifsicle.
 
    Gifsicle is free software. It is distributed under the GNU Public License,
@@ -98,8 +98,11 @@ static void all_colormap_add(const Gif_Colormap* src) {
 
     /* expand dst->col if necessary. This might change dst->col */
     if (all_colormap->ncol + src->ncol >= all_colormap->capacity) {
+        int old_capacity = all_colormap->capacity;
         all_colormap->capacity *= 2;
         Gif_ReArray(all_colormap->col, Gif_Color, all_colormap->capacity);
+        memset(&all_colormap->col[old_capacity], 0,
+               sizeof(Gif_Color) * old_capacity);
     }
 
     for (i = 0; i < src->ncol; ++i) {
@@ -402,7 +405,7 @@ initialize_optimizer(Gif_Stream *gfs, int optimize_flags)
   screen_width = gfs->screen_width;
   screen_height = gfs->screen_height;
   for (i = 0; i < gfs->nimages; i++)
-    Gif_ClipImage(gfs->images[i], 0, 0, screen_width, screen_height);
+    clip_image_to_screen(gfs->images[i], screen_width, screen_height);
 
   /* choose background */
   if (gfs->images[0]->transparent < 0

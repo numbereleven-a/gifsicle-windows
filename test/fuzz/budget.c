@@ -11,10 +11,11 @@
 
    So gifsicle.c, compiled with GIFSICLE_FUZZ_HOOK_CALLS (see inprocess.h),
    calls these wrappers instead of the operations whose cost grows with the
-   screen size. A wrapper whose operation would exceed the budget skips it
-   and sets fuzz_over_budget, and runner.c ignores the run. Each wrapper
-   first calls Gif_CalculateScreenSize(gfs, 0), as the operation it wraps
-   does, so a run within the budget behaves exactly as it would otherwise. */
+   screen size or the number of pixels. A wrapper whose operation would
+   exceed the budget skips it and sets fuzz_over_budget, and runner.c
+   ignores the run. Wrappers of operations that use the screen size first
+   call Gif_CalculateScreenSize(gfs, 0), as those operations do, so a run
+   within the budget behaves exactly as it would otherwise. */
 
 #include <config.h>
 #include "runner.h"
@@ -43,10 +44,12 @@ int gifsicle_fuzz_resize_stream(Gif_Stream* gfs, double new_width, double new_he
     Gif_CalculateScreenSize(gfs, 0);
     w = gfs->screen_width;
     h = gfs->screen_height;
-    /* resize_stream reports results too large for a GIF itself */
+    /* the resizer has screen-sized buffers for both the input and the
+       output; resize_stream reports results too large for a GIF itself */
     if (gfs->nimages > 0 && w > 0 && h > 0
-        && resize_dimensions(&w, &h, new_width, new_height, flags) == 0
-        && over_budget(gfs, w, h))
+        && (over_budget(gfs, w, h)
+            || (resize_dimensions(&w, &h, new_width, new_height, flags) == 0
+                && over_budget(gfs, w, h))))
         return -1;
     return resize_stream(gfs, new_width, new_height, flags, method,
                          scale_colors, nthreads);
@@ -64,4 +67,19 @@ int gifsicle_fuzz_full_unoptimize(Gif_Stream* gfs, int flags) {
     if (over_budget(gfs, gfs->screen_width, gfs->screen_height))
         return 1;
     return Gif_FullUnoptimize(gfs, flags);
+}
+
+/* Mapping to a new colormap, especially with dithering, costs time for every
+   image pixel. Unoptimizing and frame selection can multiply the input's
+   pixels. */
+void gifsicle_fuzz_colormap_stream(Gif_Stream* gfs, Gif_Colormap* new_cm,
+                                   Gt_OutputData* od, int allow_shrink) {
+    unsigned long long px = 0;
+    int i;
+    for (i = 0; i < gfs->nimages; ++i)
+        px += (unsigned long long) gfs->images[i]->width * gfs->images[i]->height;
+    if (px > FUZZ_MAX_TOTAL_PIXELS)
+        fuzz_over_budget = 1;
+    else
+        colormap_stream(gfs, new_cm, od, allow_shrink);
 }

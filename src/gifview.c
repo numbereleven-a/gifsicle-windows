@@ -1,5 +1,5 @@
 /* gifview.c - gifview's main loop.
-   Copyright (C) 1997-2025 Eddie Kohler, ekohler@gmail.com
+   Copyright (C) 1997-2026 Eddie Kohler, ekohler@gmail.com
    This file is part of gifview, in the gifsicle package.
 
    Gifview is free software. It is distributed under the GNU Public License,
@@ -524,6 +524,7 @@ get_input_stream(const char *name)
 {
   FILE *f;
   Gif_Stream *gfs = 0;
+  Gif_UncompressInfo gucinfo;
 
   if (name == 0 || strcmp(name, "-") == 0) {
 #ifndef OUTPUT_GIF_TO_TERMINAL
@@ -548,7 +549,9 @@ get_input_stream(const char *name)
     return 0;
   }
 
-  gfs = Gif_FullReadFile(f, GIF_READ_COMPRESSED, 0, 0);
+  Gif_InitUncompressInfo(&gucinfo);
+  gucinfo.flags = GIF_READ_COMPRESSED;
+  gfs = Gif_FullReadFile(f, &gucinfo);
   fclose(f);
 
   if (!gfs || Gif_ImageCount(gfs) == 0) {
@@ -1357,7 +1360,7 @@ main(int argc, char *argv[])
 
      case VERSION_OPT:
       printf("gifview (LCDF Gifsicle) %s\n", VERSION);
-      printf("Copyright (C) 1997-2025 Eddie Kohler\n\
+      printf("Copyright (C) 1997-2026 Eddie Kohler\n\
 This is free software; see the source for copying conditions.\n\
 There is NO warranty, not even for merchantability or fitness for a\n\
 particular purpose.\n");

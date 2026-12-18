@@ -1,5 +1,5 @@
 /* xform.c - Image transformation functions for gifsicle.
-   Copyright (C) 1997-2025 Eddie Kohler, ekohler@gmail.com
+   Copyright (C) 1997-2026 Eddie Kohler, ekohler@gmail.com
    This file is part of gifsicle.
 
    Gifsicle is free software. It is distributed under the GNU Public License,
@@ -783,15 +783,6 @@ static int scale_image_add_colors(scale_context* sctx, Gif_Image* gfo) {
            again. */
         if (Gif_FindColor(gfcm, &gfc) >= 0)
             continue;
-        /* The transparent index can't hold an opaque color; give it a
-           disabled placeholder. */
-        if (gfcm->ncol == sctx->gfi->transparent) {
-            Gif_AddColor(gfcm, &gfc, gfcm->ncol);
-            kd3_add8g(sctx->kd3, gfc.gfc_red, gfc.gfc_green, gfc.gfc_blue);
-            kd3_disable(sctx->kd3, sctx->gfi->transparent);
-            if (gfcm->ncol == sctx->scale_colors)
-                break;
-        }
         Gif_AddColor(gfcm, &gfc, gfcm->ncol);
         kd3_add8g(sctx->kd3, gfc.gfc_red, gfc.gfc_green, gfc.gfc_blue);
         ++nadded;
@@ -974,8 +965,9 @@ typedef struct scale_mixinfo {
 } scale_mixinfo;
 
 static void scale_image_data_mix(scale_context* sctx, Gif_Image* gfo) {
-    int xo, yo, i, j, nmix = 0, mixcap = sctx->iscr.width * 2;
+    int xi, xi0, xi1, xo, yo, i, j, nmix = 0, mixcap = sctx->iscr.width * 2;
     scale_color* sc = Gif_NewArray(scale_color, gfo->width);
+    scale_color* ky;
     scale_mixinfo* mix = Gif_NewArray(scale_mixinfo, mixcap);
 
     scale_image_prepare(sctx);
@@ -995,22 +987,35 @@ static void scale_image_data_mix(scale_context* sctx, Gif_Image* gfo) {
         }
     }
 
+    /* find the input columns [xi0, xi1) that contribute to the output */
+    xi0 = xi1 = nmix ? mix[0].xi : 0;
+    for (i = 0; i != nmix; ++i) {
+        xi0 = mix[i].xi < xi0 ? mix[i].xi : xi0;
+        xi1 = mix[i].xi >= xi1 ? mix[i].xi + 1 : xi1;
+    }
+    ky = Gif_NewArray(scale_color, xi1 > xi0 ? xi1 - xi0 : 1);
+
     for (yo = 0; yo != gfo->height; ++yo) {
         pixel_range2 ypr = make_pixel_range2(yo + gfo->top, sctx->oscr.height,
                                              sctx->iscr.height, sctx->oyf);
 
-        for (xo = 0; xo != gfo->width; ++xo)
-            sc_clear(&sc[xo]);
-
-        /* collect input mixes */
+        /* mix those columns' input rows... (mixing each output pixel's
+           input pixels directly would cost input rows times output
+           columns, which is slow when one dimension grows a lot) */
+        for (xi = xi0; xi != xi1; ++xi)
+            sc_clear(&ky[xi - xi0]);
         for (j = ypr.lo; j < ypr.hi; ++j) {
             float jf = mix_factor(j, ypr.bounds) * sctx->ixf * sctx->iyf;
             const scale_color* indata = &sctx->iscr.data[sctx->iscr.width*j];
-
-            for (i = 0; i != nmix; ++i)
-                SCVEC_ADDVxF(sc[mix[i].xo], indata[mix[i].xi],
-                             (float) (mix[i].f * jf));
+            for (xi = xi0; xi != xi1; ++xi)
+                SCVEC_ADDVxF(ky[xi - xi0], indata[xi], jf);
         }
+
+        /* ...then mix the columns */
+        for (xo = 0; xo != gfo->width; ++xo)
+            sc_clear(&sc[xo]);
+        for (i = 0; i != nmix; ++i)
+            SCVEC_ADDVxF(sc[mix[i].xo], ky[mix[i].xi - xi0], mix[i].f);
 
         /* generate output */
         scale_image_output_row(sctx, sc, gfo, yo);
@@ -1019,6 +1024,7 @@ static void scale_image_data_mix(scale_context* sctx, Gif_Image* gfo) {
     scale_image_complete(sctx, gfo);
 
     Gif_DeleteArray(sc);
+    Gif_DeleteArray(ky);
     Gif_DeleteArray(mix);
 }
 
@@ -1118,10 +1124,10 @@ static void scale_weightset_create(scale_weightset* wset, int nin, int nout,
 static void scale_image_data_weighted(scale_context* sctx, Gif_Image* gfo,
                                       double (*weightf)(double),
                                       double radius) {
-    int yi, yi0, yi1, xo, yo;
+    int xi, xi0, xi1, xo, yo;
     scale_color* sc = Gif_NewArray(scale_color, gfo->width);
-    scale_color* kcx = Gif_NewArray(scale_color, gfo->width * sctx->iscr.height);
-    const scale_weight* w, *ww;
+    scale_color* ky;
+    const scale_weight* wx0, *wx, *wy;
 
     if (!sctx->xweights.ws) {
         scale_weightset_create(&sctx->xweights, sctx->iscr.width,
@@ -1132,38 +1138,32 @@ static void scale_image_data_weighted(scale_context* sctx, Gif_Image* gfo,
 
     scale_image_prepare(sctx);
 
-    /* scale every input row by the X scaling factor */
-    {
-        double ycmp = radius * (sctx->oyf > 1 ? sctx->oyf : 1);
-        yi0 = (int) floor(gfo->top * sctx->oyf - ycmp - 0.0001);
-        yi0 = yi0 < 0 ? 0 : yi0;
-        yi1 = (int) ceil((gfo->top + gfo->height) * sctx->oyf + ycmp + 0.0001) + 1;
-        yi1 = yi1 < (int) sctx->iscr.height ? yi1 : (int) sctx->iscr.height;
-    }
-
-    for (ww = sctx->xweights.ws; ww->opos < gfo->left; ++ww)
+    /* find the input columns [xi0, xi1) that contribute to the output */
+    for (wx0 = sctx->xweights.ws; wx0->opos < gfo->left; ++wx0)
         /* skip */;
-    for (yi = yi0; yi != yi1; ++yi) {
-        const scale_color* iscr = &sctx->iscr.data[sctx->iscr.width * yi];
-        scale_color* oscr = &kcx[(unsigned) gfo->width * yi];
-        for (xo = 0; xo != gfo->width; ++xo)
-            sc_clear(&oscr[xo]);
-        for (w = ww; w->opos < gfo->left + gfo->width; ++w)
-            SCVEC_ADDVxF(oscr[w->opos - gfo->left], iscr[w->ipos], w->w);
+    xi0 = xi1 = wx0->ipos;
+    for (wx = wx0; wx->opos < gfo->left + gfo->width; ++wx) {
+        xi0 = wx->ipos < xi0 ? wx->ipos : xi0;
+        xi1 = wx->ipos >= xi1 ? wx->ipos + 1 : xi1;
     }
+    ky = Gif_NewArray(scale_color, xi1 - xi0);
 
-    /* scale the resulting rows by the y factor */
-    for (w = sctx->yweights.ws; w->opos < gfo->top; ++w)
+    for (wy = sctx->yweights.ws; wy->opos < gfo->top; ++wy)
         /* skip */;
     for (yo = 0; yo != gfo->height; ++yo) {
+        /* scale those columns by the Y factor... */
+        for (xi = xi0; xi != xi1; ++xi)
+            sc_clear(&ky[xi - xi0]);
+        for (; wy->opos < gfo->top + yo + 1; ++wy) {
+            const scale_color* iscr = &sctx->iscr.data[sctx->iscr.width * wy->ipos];
+            for (xi = xi0; xi != xi1; ++xi)
+                SCVEC_ADDVxF(ky[xi - xi0], iscr[xi], wy->w);
+        }
+        /* ...then by the X factor */
         for (xo = 0; xo != gfo->width; ++xo)
             sc_clear(&sc[xo]);
-        for (; w->opos < gfo->top + yo + 1; ++w) {
-            const scale_color* iscr = &kcx[(unsigned) gfo->width * w->ipos];
-            assert(w->ipos >= yi0 && w->ipos < yi1);
-            for (xo = 0; xo != gfo->width; ++xo)
-                SCVEC_ADDVxF(sc[xo], iscr[xo], w->w);
-        }
+        for (wx = wx0; wx->opos < gfo->left + gfo->width; ++wx)
+            SCVEC_ADDVxF(sc[wx->opos - gfo->left], ky[wx->ipos - xi0], wx->w);
         /* generate output */
         scale_image_output_row(sctx, sc, gfo, yo);
     }
@@ -1171,7 +1171,7 @@ static void scale_image_data_weighted(scale_context* sctx, Gif_Image* gfo,
     scale_image_complete(sctx, gfo);
 
     Gif_DeleteArray(sc);
-    Gif_DeleteArray(kcx);
+    Gif_DeleteArray(ky);
 }
 
 static void scale_image_data_catrom(scale_context* sctx, Gif_Image* gfo) {
@@ -1294,7 +1294,7 @@ static void scale_image(scale_context* sctx, int method) {
     Gif_ReleaseCompressedImage(gfi);
     *gfi = gfo;
     if (was_compressed) {
-        Gif_FullCompressImage(sctx->gfs, gfi, &gif_write_info);
+        compress_image(sctx->gfs, gfi, &gif_write_info);
         Gif_ReleaseUncompressedImage(gfi);
     }
 }
@@ -1433,13 +1433,20 @@ resize_stream(Gif_Stream* gfs,
         && method != SCALE_METHOD_LANCZOS3 && method != SCALE_METHOD_MITCHELL)
         method = SCALE_METHOD_POINT;
 
-    /* Opaque output pixels need a color other than the transparent one. */
+    /* Opaque output pixels need a color other than the transparent one.
+       Colors added by --resize-colors must not land at a transparent
+       index, so extend colormaps past them with black, which is how
+       pixels with no color display. */
     for (i = 0; i < gfs->nimages; ++i) {
         Gif_Image* gfi = gfs->images[i];
         Gif_Colormap* gfcm = gfi->local ? gfi->local : gfs->global;
         if (gfcm && gfcm->ncol == 1 && gfi->transparent == 0) {
             Gif_Color gfc = gfcm->col[0];
             Gif_AddColor(gfcm, &gfc, -1);
+        }
+        while (gfcm && scale_colors > 0 && gfcm->ncol <= gfi->transparent) {
+            Gif_Color black = {0, 0, 0, 0, 0};
+            Gif_AddColor(gfcm, &black, -1);
         }
     }
 

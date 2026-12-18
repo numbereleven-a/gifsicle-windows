@@ -1,5 +1,5 @@
 /* gifdiff.c - Gifdiff compares GIF images for identical appearance.
-   Copyright (C) 1998-2025 Eddie Kohler, ekohler@gmail.com
+   Copyright (C) 1998-2026 Eddie Kohler, ekohler@gmail.com
    This file is part of gifdiff, in the gifsicle package.
 
    Gifdiff is free software. It is distributed under the GNU Public License,
@@ -46,15 +46,18 @@ static const char *filename2;
 static unsigned screen_width, screen_height;
 #define TRANSP (0)
 
-static uint16_t *gdata[2];
-static uint16_t *glast[2];
-static uint16_t *scratch;
-static uint16_t *line;
+typedef uint32_t color_index_t;
+static color_index_t *gdata[2];
+static color_index_t *glast[2];
+static color_index_t *scratch;
+static color_index_t *line;
 
 static int brief;
 static int ignore_redundancy;
 
 static Clp_Parser* clp;
+
+void fatal_error(const char* format, ...);
 
 
 static void
@@ -68,7 +71,7 @@ combine_colormaps(Gif_Colormap *gfcm, Gif_Colormap *newcm)
 }
 
 static void
-fill_area(uint16_t *data, int l, int t, int w, int h, uint16_t val)
+fill_area(color_index_t *data, int l, int t, int w, int h, color_index_t val)
 {
   int x;
   data += screen_width * t + l;
@@ -80,12 +83,12 @@ fill_area(uint16_t *data, int l, int t, int w, int h, uint16_t val)
 }
 
 static void
-copy_area(uint16_t *dst, const uint16_t *src, int l, int t, int w, int h)
+copy_area(color_index_t *dst, const color_index_t *src, int l, int t, int w, int h)
 {
   dst += screen_width * t + l;
   src += screen_width * t + l;
   for (; h > 0; --h, dst += screen_width, src += screen_width)
-    memcpy(dst, src, sizeof(uint16_t) * w);
+    memcpy(dst, src, sizeof(color_index_t) * w);
 }
 
 static void
@@ -112,9 +115,9 @@ apply_image(int is_second, Gif_Stream *gfs, int imageno)
   Gif_Image *gfi = gfs->images[imageno];
   Gif_Image *pgfi = imageno ? gfs->images[imageno - 1] : 0;
   int width;
-  uint16_t map[256];
-  uint16_t *data = gdata[is_second];
-  uint16_t *last = glast[is_second];
+  color_index_t map[256];
+  color_index_t *data = gdata[is_second];
+  color_index_t *last = glast[is_second];
   Gif_Colormap *gfcm = gfi->local ? gfi->local : gfs->global;
   int gfcm_ncol = gfcm ? gfcm->ncol : 0;
 
@@ -129,6 +132,10 @@ apply_image(int is_second, Gif_Stream *gfs, int imageno)
   /* uncompress and clip. Frames can extend past the logical screen; clip
      before using the frame's bounds */
   Gif_UncompressImage(gfs, gfi);
+  if (!gfi->img)
+    /* without image data, the frame can't be clipped or compared */
+    fatal_error("%s:#%d: can't uncompress image\n",
+                is_second ? filename2 : filename1, imageno);
   Gif_ClipImage(gfi, 0, 0, screen_width, screen_height);
   width = gfi->width;
 
@@ -154,21 +161,21 @@ apply_image(int is_second, Gif_Stream *gfs, int imageno)
     } else
       pgfi = 0;
     for (y = tp; y < bt; ++y) {
-      uint16_t *outd = data + screen_width * y + lf;
+      color_index_t *outd = data + screen_width * y + lf;
       if (!any_change)
-        memcpy(line, outd, (rt - lf) * sizeof(uint16_t));
+        memcpy(line, outd, (rt - lf) * sizeof(color_index_t));
       if (pgfi && y >= pgfi->top && y < pgfi->top + pgfi->height)
         memcpy(outd + pgfi->left - lf,
                last + screen_width * y + pgfi->left,
-               pgfi->width * sizeof(uint16_t));
+               pgfi->width * sizeof(color_index_t));
       if (y >= gfi->top && y < gfi->top + gfi->height) {
-        uint16_t *xoutd = outd + gfi->left - lf;
+        color_index_t *xoutd = outd + gfi->left - lf;
         const uint8_t *ind = gfi->img[y - gfi->top];
         for (x = 0; x < width; ++x, ++ind, ++xoutd)
           if (map[*ind] != TRANSP)
             *xoutd = map[*ind];
       }
-      if (!any_change && memcmp(line, outd, (rt - lf) * sizeof(uint16_t)) != 0)
+      if (!any_change && memcmp(line, outd, (rt - lf) * sizeof(color_index_t)) != 0)
         any_change = 1;
     }
   }
@@ -178,7 +185,7 @@ apply_image(int is_second, Gif_Stream *gfs, int imageno)
 
   /* switch 'glast' with 'scratch' if necessary */
   if (gfi->disposal == GIF_DISPOSAL_PREVIOUS) {
-    uint16_t *x = scratch;
+    color_index_t *x = scratch;
     scratch = glast[is_second];
     glast[is_second] = x;
   }
@@ -277,12 +284,12 @@ compare(Gif_Stream *s1, Gif_Stream *s2)
   screen_width = s1->screen_width;
   screen_height = s1->screen_height;
 
-  gdata[0] = Gif_NewArray(uint16_t, screen_width * screen_height);
-  gdata[1] = Gif_NewArray(uint16_t, screen_width * screen_height);
-  glast[0] = Gif_NewArray(uint16_t, screen_width * screen_height);
-  glast[1] = Gif_NewArray(uint16_t, screen_width * screen_height);
-  scratch = Gif_NewArray(uint16_t, screen_width * screen_height);
-  line = Gif_NewArray(uint16_t, screen_width);
+  gdata[0] = Gif_NewArray(color_index_t, screen_width * screen_height);
+  gdata[1] = Gif_NewArray(color_index_t, screen_width * screen_height);
+  glast[0] = Gif_NewArray(color_index_t, screen_width * screen_height);
+  glast[1] = Gif_NewArray(color_index_t, screen_width * screen_height);
+  scratch = Gif_NewArray(color_index_t, screen_width * screen_height);
+  line = Gif_NewArray(color_index_t, screen_width);
 
   /* Merge all distinct colors from the two images into one colormap, setting
      the 'pixel' slots in the images' colormaps to the corresponding values
@@ -323,9 +330,9 @@ compare(Gif_Stream *s1, Gif_Stream *s2)
 
     /* compare pixels */
     if (memcmp(gdata[0], gdata[1],
-               screen_width * screen_height * sizeof(uint16_t)) != 0) {
+               screen_width * screen_height * sizeof(color_index_t)) != 0) {
       unsigned d, c = screen_width * screen_height;
-      uint16_t *d1 = gdata[0], *d2 = gdata[1];
+      color_index_t *d1 = gdata[0], *d2 = gdata[1];
       for (d = 0; d < c; d++, d1++, d2++)
         if (*d1 != *d2) {
           name_color(*d1, newcm, buf1, sizeof(buf1));
@@ -480,6 +487,7 @@ read_stream(const char **filename)
 {
     FILE *f;
     Gif_Stream *gfs;
+    Gif_UncompressInfo gucinfo;
     if (*filename == 0) {
 #if 0
         /* Since gifdiff always takes explicit filename arguments,
@@ -506,7 +514,11 @@ read_stream(const char **filename)
             fatal_error("%s: %s\n", *filename, strerror(errno));
     }
     gifread_error_count = 0;
-    gfs = Gif_FullReadFile(f, GIF_READ_COMPRESSED, *filename, gifread_error);
+    Gif_InitUncompressInfo(&gucinfo);
+    gucinfo.flags = GIF_READ_COMPRESSED;
+    gucinfo.landmark = *filename;
+    gucinfo.handler = gifread_error;
+    gfs = Gif_FullReadFile(f, &gucinfo);
     if (!gfs)
         fatal_error("%s: file not in GIF format\n", *filename);
     return gfs;
@@ -537,7 +549,7 @@ main(int argc, char *argv[])
 
      case VERSION_OPT:
       printf("gifdiff (LCDF Gifsicle) %s\n", VERSION);
-      printf("Copyright (C) 1998-2025 Eddie Kohler\n\
+      printf("Copyright (C) 1998-2026 Eddie Kohler\n\
 This is free software; see the source for copying conditions.\n\
 There is NO warranty, not even for merchantability or fitness for a\n\
 particular purpose.\n");

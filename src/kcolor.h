@@ -1,5 +1,5 @@
 /* kcolor.h - Color-oriented function declarations for gifsicle.
-   Copyright (C) 2013-2021 Eddie Kohler, ekohler@gmail.com
+   Copyright (C) 2013-2026 Eddie Kohler, ekohler@gmail.com
    This file is part of gifsicle.
 
    Gifsicle is free software. It is distributed under the GNU Public License,
@@ -231,7 +231,8 @@ static inline void kd3_enable_all(kd3_tree* kd3) {
 }
 
 
-typedef uint32_t kchist_count_t;
+/* Pixel counts saturate at the maximum `kchist_count_t`. */
+typedef unsigned long kchist_count_t;
 typedef struct kchistitem {
     kacolor ka;
     kchist_count_t count;
@@ -245,9 +246,15 @@ typedef struct kchist {
 
 void kchist_init(kchist* kch);
 void kchist_cleanup(kchist* kch);
-void kchist_make(kchist* kch, Gif_Stream* gfs, uint32_t* ntransp);
+void kchist_make(kchist* kch, Gif_Stream* gfs, kchist_count_t* ntransp);
 kchistitem* kchist_add(kchist* kch, kcolor color, kchist_count_t count);
 void kchist_compress(kchist* kch);
+
+/* return `a + b`, saturating */
+static inline kchist_count_t kchist_count_add(kchist_count_t a,
+                                              kchist_count_t b) {
+    return a + b < a ? (kchist_count_t) -1 : a + b;
+}
 
 static inline int kchistitem_compare_red(const void* va, const void* vb) {
     const kchistitem* a = (const kchistitem*) va;

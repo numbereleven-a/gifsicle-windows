@@ -1,5 +1,5 @@
 /* support.c - Support functions for gifsicle.
-   Copyright (C) 1997-2025 Eddie Kohler, ekohler@gmail.com
+   Copyright (C) 1997-2026 Eddie Kohler, ekohler@gmail.com
    This file is part of gifsicle.
 
    Gifsicle is free software. It is distributed under the GNU Public License,
@@ -91,6 +91,15 @@ void stop_error(const char* format, ...) {
     verror((const char*) 0, 0, 3, format, val);
     va_end(val);
     gtmsgs.stopping = 1;
+}
+
+/* Compress `gfi` in memory. An image whose compressed data is too large
+   cannot be written, so failure is fatal, like running out of memory. With
+   GIF_WRITE_SHRINK, a failed attempt keeps the existing compressed data. */
+void compress_image(Gif_Stream* gfs, Gif_Image* gfi,
+                    const Gif_CompressInfo* gcinfo) {
+    if (!Gif_FullCompressImage(gfs, gfi, gcinfo) && !gfi->compressed)
+        fatal_error("compressed image too large");
 }
 
 void lerror(const char* landmark, const char* format, ...) {
@@ -492,8 +501,12 @@ image_info(FILE *where, Gif_Stream *gfs, Gif_Image *gfi, int flags)
 
   verbose_endline();
   fprintf(where, "  + image #%d ", num);
-  if (Gif_ImageName(gfi))
-    fprintf(where, "#%s ", Gif_ImageName(gfi));
+  if (Gif_ImageName(gfi)) {
+    const char* name = Gif_ImageName(gfi);
+    fputc('#', where);
+    safe_puts(name, strlen(name), where);
+    fputc(' ', where);
+  }
 
   fprintf(where, "%dx%d", gfi->width, gfi->height);
   if (gfi->left || gfi->top)
@@ -548,8 +561,11 @@ char *
 explode_filename(const char *filename, int number, const char *name, int max_nimages)
 {
   char *s;
-  int l = strlen(filename);
-  l += name ? strlen(name) : 10;
+  int l;
+  if (name && (strlen(name) > 256 || strpbrk(name, "/\\:")))
+    name = 0;
+
+  l = strlen(filename) + (name ? strlen(name) : 10);
 
   s = Gif_NewArray(char, l + 3);
   if (name)
@@ -942,12 +958,10 @@ read_text_colormap(FILE *f, const char *name)
   while (fgets(buf, BUFSIZ, f)) {
 
     if (sscanf(buf, "%g %g %g", &fred, &fgreen, &fblue) == 3) {
-      if (fred < 0) fred = 0;
-      if (fgreen < 0) fgreen = 0;
-      if (fblue < 0) fblue = 0;
-      red = (unsigned)(fred + .5);
-      green = (unsigned)(fgreen + .5);
-      blue = (unsigned)(fblue + .5);
+      /* clamp before converting; NaN becomes 0 */
+      red = fred >= 0 ? (unsigned) ((fred < 255 ? fred : 255) + .5) : 0;
+      green = fgreen >= 0 ? (unsigned) ((fgreen < 255 ? fgreen : 255) + .5) : 0;
+      blue = fblue >= 0 ? (unsigned) ((fblue < 255 ? fblue : 255) + .5) : 0;
       goto found;
 
     } else if (buf[0] == '#'
@@ -1030,7 +1044,12 @@ read_colormap_file(const char *name, FILE *f)
   c = getc(f);
   ungetc(c, f);
   if (c == 'G') {
-    Gif_Stream *gfs = Gif_FullReadFile(f, GIF_READ_COMPRESSED, 0, no_gifread_error);
+    Gif_UncompressInfo gucinfo;
+    Gif_Stream* gfs;
+    Gif_InitUncompressInfo(&gucinfo);
+    gucinfo.flags = GIF_READ_COMPRESSED;
+    gucinfo.handler = no_gifread_error;
+    gfs = Gif_FullReadFile(f, &gucinfo);
     if (!gfs)
       lerror(name, "file not in GIF format");
     else if (!gfs->global
@@ -1284,6 +1303,22 @@ set_background(Gif_Stream *gfs, Gt_OutputData *output_data)
 
 
 
+/* Clip gfi to an sw x sh screen. A frame entirely outside the screen becomes
+   a transparent 1x1 placeholder inside it, since readers treat a zero width
+   or height as the screen's. The placeholder must not erase anything. */
+void
+clip_image_to_screen(Gif_Image* gfi, int sw, int sh)
+{
+    Gif_ClipImage(gfi, 0, 0, sw, sh);
+    if ((gfi->width == 0 || gfi->height == 0) && sw > 0 && sh > 0) {
+        gfi->left = gfi->left < sw ? gfi->left : sw - 1;
+        gfi->top = gfi->top < sh ? gfi->top : sh - 1;
+        Gif_MakeImageEmpty(gfi);
+        if (gfi->disposal == GIF_DISPOSAL_BACKGROUND)
+            gfi->disposal = GIF_DISPOSAL_ASIS;
+    }
+}
+
 static void
 handle_flip_and_rotate(Gif_Image* desti, Gt_Frame* fr)
 {
@@ -1293,14 +1328,8 @@ handle_flip_and_rotate(Gif_Image* desti, Gt_Frame* fr)
 
     /* Flips and rotations are relative to the logical screen. Parts of
        frames outside the screen are invisible and have no transformed
-       position, so drop them; a frame entirely outside the screen becomes a
-       transparent 1x1 placeholder inside the screen. */
-    Gif_ClipImage(desti, 0, 0, sw, sh);
-    if ((desti->width == 0 || desti->height == 0) && sw > 0 && sh > 0) {
-        desti->left = desti->left < sw ? desti->left : sw - 1;
-        desti->top = desti->top < sh ? desti->top : sh - 1;
-        Gif_MakeImageEmpty(desti);
-    }
+       position, so drop them. */
+    clip_image_to_screen(desti, sw, sh);
 
     if (fr->flip_horizontal)
         flip_image(desti, fr, 0);
@@ -1549,6 +1578,31 @@ merge_frame_interval(Gt_Frameset *fset, int f1, int f2,
     goto error;
   }
 
+  /* Refuse frames larger than the screen size limit before uncompressing
+     them. Such a frame can't fit on an allowed screen, but only the first
+     frame grows the screen, so a later one would otherwise go unnoticed and
+     cost memory in proportion to its size. An explicit --logical-screen
+     raises the limit, as it does for the screen itself. */
+  {
+    int max_w = output_data->max_screen_width;
+    int max_h = output_data->max_screen_height;
+    if (output_data->screen_mode == 1) {
+      max_w = output_data->screen_width > max_w ? output_data->screen_width : max_w;
+      max_h = output_data->screen_height > max_h ? output_data->screen_height : max_h;
+    }
+    for (i = 0; i < nmerger; i++) {
+      Gif_Image *gfi = merger[i]->image;
+      if (gfi->width > max_w || gfi->height > max_h) {
+        lerror(merger[i]->stream->landmark,
+               "frame size %dx%d too large\n"
+               "  (The limit is %dx%d. Change it with %<--max-screen%>, or\n"
+               "  set the screen size with %<--logical-screen%>.)",
+               gfi->width, gfi->height, max_w, max_h);
+        goto error;
+      }
+    }
+  }
+
   /* decide whether stream is huge */
   {
     size_t s;
@@ -1726,7 +1780,7 @@ merge_frame_interval(Gt_Frameset *fset, int f1, int f2,
     /* compress immediately if possible to save on memory */
     if (desti->img) {
       if (compress_immediately > 0) {
-        Gif_FullCompressImage(dest, desti, &gif_write_info);
+        compress_image(dest, desti, &gif_write_info);
         Gif_ReleaseUncompressedImage(desti);
       } else if (desti->compressed)
         Gif_ReleaseCompressedImage(desti);
